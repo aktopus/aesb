@@ -31,6 +31,18 @@ The checkout target date is `$ARGUMENTS` (may be empty). Resolve it BEFORE askin
 
 Once resolved, state the target date in one short line before the first prompt (e.g. "Checking out for 2026-05-26.") so the user can catch a mis-parse early. Do not add coaching to that line.
 
+## Collision check — do this BEFORE the first prompt
+
+Right after resolving the date, check whether `/Users/akpanoluo/code/vault/journal/YYYY-MM-DD.md` already exists. Do this before asking anything, because an existing file is the strongest signal that the target date is wrong (a late-night checkout mislabeled as the prior day, an entry that was itself saved under the wrong date). Catching it here is cheap; catching it after five answers means re-filing both entries.
+
+- **File does not exist** → proceed to the first prompt. Nothing to announce.
+- **File exists** → do NOT assume a second pass. Show the user, in one short block, what is already there (its `## Got done` text, trimmed to a line or two, plus the file's modification time in ET) and ask what to do, with these options:
+  1. **Same day, second pass** — append a new `## Second pass, [time]` section to the existing file.
+  2. **The existing entry belongs to a different day** — ask which date, move the file to that date (rename + re-stamp every `YYYY-MM-DD` in its frontmatter and H1), then write this checkout fresh at the resolved date. Check that the destination date's file does not also exist before moving; if it does, stop and ask again.
+  3. **This checkout is for a different day** — ask which date, re-resolve, re-run this collision check against the new date.
+
+  Wait for the answer. Then confirm the chosen date in one short line (e.g. "Checking out for 2026-05-26, second pass.") and proceed to the first prompt. Do not coach, do not guess which option is likely.
+
 After all five answers are in, save the responses to the **absolute** path `/Users/akpanoluo/code/vault/journal/YYYY-MM-DD.md` where `YYYY-MM-DD` is the **resolved target date** (NOT necessarily today). Always write this absolute path — never a relative `journal/...` path, which resolves against whatever directory the session is running from and scatters entries outside the vault. Use the format at the bottom of this document.
 
 ## The five prompts (ask one at a time, in order)
@@ -88,7 +100,9 @@ tags:
 #checkout #journal #akpanoluo
 ```
 
-If a journal file for the resolved target date already exists, append a new dated section to it (e.g., `## Second pass, [time]`) rather than overwriting. Multiple checkouts for the same day are valid.
+A second pass (chosen in the collision check above) appends a `## Second pass, [time]` section to the existing file, with the five headings nested one level down (`### Got done` …) and a fresh `---` + tags footer. Multiple checkouts for the same day are valid — but only when the user chose that in the collision check. Never append to a file the user has not seen.
+
+If the file appeared between the collision check and the save (another session wrote it), re-run the collision check before writing. Never overwrite.
 
 After saving, **confirm the file actually exists on disk** (the write isn't "done" until verified — this is the step that prevents a checkout that only *looks* complete). Then end with this exact two-line completion marker as the final thing in your reply, and nothing after it:
 

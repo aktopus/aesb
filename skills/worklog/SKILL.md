@@ -7,7 +7,7 @@ description: "Use when the user signals a task is wrapping up (says 'done', 'shi
 
 Write a worklog entry summarizing the chat session. Default location:
 
-    ~/Documents/vault/worklog/YYYY/MM-month/YYYY-MM-DD-<topic>/overview.md
+    /Users/akpanoluo/code/vault/work-logs/YYYY/MM-month/YYYY-MM-DD-<topic>/overview.md
 
 If a worklog for the active task already exists, update it rather than creating a new one. Use today's real date (run `date +%Y-%m-%d` if unsure) and a kebab-case topic slug derived from the session's dominant theme.
 

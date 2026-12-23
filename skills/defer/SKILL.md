@@ -1,9 +1,11 @@
 ---
 name: defer
-description: Create, review, or manage deferral files in /code/vault/deferred/. Use when the user says "create a deferral", "defer this", "add this to deferrals", "this is follow-up work", "we'll come back to this", OR when the SessionStart hook surfaces due deferrals and the user picks an action (extend / graduate / close / drop / skip).
+description: Review, graduate, or close LEGACY deferral files in /code/vault/deferred/ when the user asks for the deferral queue by name or picks an action on a file (graduate to ticket / close / drop). Never creates a file. "Defer this" / "this is follow-up work" means a Jira deferral ticket per CLAUDE.md Deferrals Workflow (three-exit gate), not this skill.
 ---
 
 # Defer skill
+
+> **Superseded for new work (2026-09-06, noted here 2026-11-05).** A deferral is a Jira deferral ticket (ASB, assignee Akpanoluo, Start date = return date, description opening `**Deferral ticket** from ASB-<source> …`). Do not write a new file into `/code/vault/deferred/`. The file procedure below applies only to the legacy files already there; each one graduates through the three-exit gate when touched and is then deleted.
 
 Deferrals are deferred work: tasks surfaced during a larger investigation that aren't ready for a full work-log yet. This skill handles creating new deferrals and reviewing existing ones when they come up on their return date.
 

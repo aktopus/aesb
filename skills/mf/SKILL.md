@@ -11,20 +11,62 @@ Execute the **Merge Flow** as defined in the project's CLAUDE.md. This is the co
 
 When invoked, execute ALL steps of the Merge Flow from CLAUDE.md in sequence **without pausing for confirmation**:
 
-1. Create work-log
-2. Create worktree
+1. Create work-log: `work-logs/YYYY/MM-month/YYYY-MM-DD-<topic>/overview.md` with worktree path and branch name in the header
+2. Create worktree (if not already in one): `git worktree add ../abuilder-<branch> -b <branch>`, then surface `Run \`/rename <branch>\` to align the session chip with the new worktree.` on its own line
 3. Copy modified files from main to worktree, then commit in the worktree
-4. Push branch (from the worktree)
+4. Push branch (from the worktree): `git push -u origin <branch>`
+4.5. **Branch on top of latest `main`** — see Step 4.5 below
+4.6. **Fleet-wide silo-coverage check** — see Step 4.6 below
+4.65. **SQL EXPLAIN gate** — see Step 4.65 below
+4.7. **Out-of-VCS dependency check** — see Step 4.7 below
 4.8. **Run the test suite — hard gate, blocks PR creation on failure** — see Step 4.8 below
 4.9. **Update or create the Jira ticket — hook-enforced** — see Step 4.9 below (In Review transition happens after step 7)
-5. Create PR via `awscc create-pull-request`
-6. **Run `/code-review:code-review` and `/preflight --full` at the same time** — see Code Review and Step 6.5 below; fix nothing until both have returned
-6.5. **Review comparison** — table in the worklog, one row in the ledger; assessment at 40 rows — see Step 6.5 below
-7. Squash-merge with a meaningful commit message (auto-generate, do NOT ask to confirm)
+5. Create PR:
+   ```bash
+   awscc create-pull-request \
+     --title "<concise title>" \
+     --description "## Summary\n<description>\n\n## Work Log\n/code/vault/work-logs/..." \
+     --targets repositoryName=abuilder,sourceReference=<branch>,destinationReference=main
+   ```
+5.5. ~~Gotcha checker~~ — **retired 2026-10-19** (see Step 5.5 below); go straight from step 5 to step 6
+6. **Run both reviews in full, at the same time**: A = `/code-review high --max-findings all <branch>`, B = the bot's 3-hunt review: its posted review where the bot covers the PR (abuilder, since `mode: all`), else `/review-pr <PR> --dry-run`. Fix nothing until both return — see Step 6 below
+6.5. **Review comparison** — table in the worklog, one row in study 2 (`review-comparison-study-2.md`); assessment at 40 rows — see Step 6 below
+7. Squash-merge with a meaningful commit message (auto-generate, do NOT ask to confirm):
+   ```bash
+   awscc merge-pull-request-by-squash \
+     --pull-request-id <PR_ID> \
+     --repository-name abuilder \
+     --source-commit-id <COMMIT_SHA> \
+     --commit-message "$(cat <<'EOF'
+   <Title: concise summary of what changed>
+
+   <1-3 sentences: why this change was made and what it affects>
+
+   Jira: ASB-<n>
+   EOF
+   )"
+   ```
+7.5. **First-exercise check** — see Step 7.5 below
 8. Cleanup — see critical rules below
 9. Update work-log with PR ID, final commit SHA, set status to Completed
 
-Refer to the **Merge Flow** section in the project CLAUDE.md (`/Users/akpanoluo/code/CLAUDE.md`) for exact commands and formatting rules.
+Skip any step that is already done (e.g. already in a worktree with committed changes → go to push).
+
+## Step 4.5: Branch On Top Of Latest `main` — Run Before PR Creation
+
+Catches cross-window-overlap conflicts at the cheap resolution venue:
+
+```bash
+git fetch origin main
+git merge-base --is-ancestor origin/main HEAD || \
+  (git rebase origin/main && git push --force-with-lease)
+```
+
+Up to date → ~1s no-op. Behind → the rebase + `--force-with-lease` resolves at branch level instead of failing at squash-merge time. CodeCommit's squash-merge refuses merge commits on the source branch, so a reactive `git merge origin/main` does not help; rebase is the only correct fix. Origin: `/code/vault/work-logs/2026/04-april/2026-04-26-merge-flow-preflight-check/overview.md`.
+
+## Step 4.6: Fleet-Wide Silo-Coverage Check — Run Before PR Creation
+
+Fires when the diff touches any silo-keyed routing config in `airflow-dags/daily_test/` (today `daily_test_warehouse_sizes.csv`; tomorrow any file with the same silo-keyed rows). Run the protocol in `/code/vault/context/fleet-warehouse-coverage-check.md`. PASS → continue. FAIL → **block**, surface the missing warehouses, decide provision-vs-drop-the-rows, re-run. Guards the 2026-04-27 regression where 6 unprovisioned warehouses took down 5 of 18 routed silos overnight.
 
 ## Key Rules
 
@@ -34,6 +76,23 @@ Refer to the **Merge Flow** section in the project CLAUDE.md (`/Users/akpanoluo/
 - Do not pause between steps to ask for confirmation
 - If there's an existing worktree with uncommitted changes, use it rather than creating a new one
 - Ask if the user wants a paired work-log only if one doesn't already exist for this work
+
+## Step 4.65: SQL EXPLAIN Gate — Run Before PR Creation (ASB-4763)
+
+Fires when the diff touches `airflow-dags/`, `iceberg_athena/`, `sp/` or `schema/`. Renders every Snowflake statement the changed DAGs submit, for every silo that runs them, in both regions, and compiles each with `EXPLAIN` on the matching account. Catches the SQL that compiles for most silos and fails for one silo or one region (a column missing on an EU mirror, one silo's older table layout, a bad render). From the worktree root:
+
+```bash
+/usr/bin/python3 -W ignore -m scripts.explain_gate.gate
+```
+
+- Exit 0 and `FAIL=0` → continue. **Exit 1 → block**: fix the SQL or the live schema (an out-of-VCS DDL is step 4.7's job), re-run.
+- **Exit 2 → the gate could not check** (`ERROR` lines: a connection failed, a session timed out, a 390114). Not a finding about the SQL, and not a pass: fix the connection, re-run, do not merge on exit 2.
+- `UNCOVERED <file>` lines: the file changes SQL no source renders. Not a block. Say in the PR's Testing section what checked that SQL (a dev-database run, a rendered EXPLAIN by hand), or add a `Source` for the DAG in `scripts/explain_gate/sources.py` in the same PR.
+- `SKIP` lines are statement kinds EXPLAIN cannot take (CALL, COPY, BEGIN). `NOTE` lines are compile errors the DAG heals itself before the statement runs: a source table the DAG treats as optional, a table it CREATEs IF NOT EXISTS, a column it ADDs (a PR that adds a mirror column compiles against the live table, which is not widened yet). Read each NOTE once; a NOTE that names a column the PR did not add is a real finding.
+- Needs the laptop's keypair profiles in `~/.snowflake/connections.toml` (`default` = US, `eu` = EU). Compiles as that user's role, so an Airflow-side privilege gap is not seen. Takes about 80 s for `--all` (491 statements, six connections side by side).
+- `--render-only` prints the SQL with no connection; `--all` runs every source; `--source <name> --region <r>` narrows; `--report <path>` writes JSON lines.
+
+Origin: ASB-4763 (2026-10-28), the `unchecked-change` cause class: 12 of 20 tickets were compile errors seen first in production (ASB-3811 class).
 
 ## Step 4.7: Out-of-VCS Dependency Check — Run Before PR Creation
 
@@ -73,14 +132,21 @@ From the worktree root:
 python3 -m pytest tests/ -q
 ```
 
-**On this laptop, run it as `/usr/bin/python3 -m pytest tests/ -q`** (2026-10-06). Bare `python3`
+**On this laptop, run it as `~/.venvs/abuilder-py312/bin/python -m pytest tests/ -q`** (2026-12-22).
+That environment is Python 3.12 with `apache-airflow==2.11.2`, the same pair production runs, so an
+import that fails in production fails here too. On main `3a11fd12` it gave 8,341 passed, 178 skipped
+and 1 failed; the 1 is `tests/test_api_data_sync.py::test_the_builder_vocabulary_reads_the_mirror_only_for_synced_silos`,
+which passes when its file runs alone (test-order dependence, not yet fixed). Package list:
+`~/.venvs/abuilder-py312/requirements.lock.txt`. The older fallback follows.
+
+Fallback: `/usr/bin/python3 -m pytest tests/ -q` (2026-10-06). Bare `python3`
 now resolves to Homebrew 3.14, which has no pytest, so the command above dies with
 `No module named pytest` before collecting a test. That is a missing interpreter, not a red
 suite and not a pass; `/usr/bin/python3` (3.9.6) is the one with the dev deps.
 
 - **PASS** → continue to step 5.
 - **FAIL** → **block**. Do not open the PR. Surface the failing output to the user, fix it,
-  re-run until green. This is a hard gate, unlike step 5.5's gotcha checker.
+  re-run until green. This is a hard gate.
 - **Deps missing** (`ModuleNotFoundError` at collection) → `pip install -r
   airflow/requirements-dev.txt`, then re-run. That file is deliberately self-sufficient:
   those two commands take a clean interpreter to a green suite, verified in an empty venv.
@@ -105,17 +171,17 @@ Three interpreters are in play and **none of the test runs use production's**:
 |-------------|-------|------|
 | ~3.9 (laptop) | this step | pytest |
 | 3.11 | CodeBuild `standard:7.0` | pytest |
-| **3.8.19** | `apache/airflow:2.8.4` | **what production actually executes** |
+| **3.12** | `apache/airflow:2.11.2` | **what production actually executes** (3.8.19 / 2.8.4 until ASB-3486, 2026-10-13) |
 
-So 3.9+ syntax (`match`, runtime `X | None`, `datetime.UTC`) passes this gate, passes
-CodeBuild, then fails at DagBag import in prod — where the DAG **silently disappears from
+So code that passes on 3.9 and 3.11 can still break on 3.12 (modules removed in 3.12, such as
+`distutils` and `imp`), passing this gate and CodeBuild, then failing at DagBag import in prod — where the DAG **silently disappears from
 the scheduler** rather than erroring loudly. `airflow/buildspec.yml` covers this with a
 `compileall` step against the real base image, but that only runs on a manual AirflowDeploy.
 
 If a diff adds syntax you're unsure about, check it directly:
 
 ```bash
-docker run --rm -v "$PWD":/src --entrypoint python apache/airflow:2.8.4 \
+docker run --rm -v "$PWD":/src --entrypoint python apache/airflow:2.11.2 \
   -m compileall -q /src/airflow-dags
 ```
 
@@ -124,7 +190,7 @@ so a red suite can't ship inside a built image. Keep the two in sync — if the 
 changes here, change it there. That buildspec has a `SKIP_TESTS=1` escape hatch for incident
 response covering its dev-dep install and its pytest run — the two steps that can fail for
 reasons unrelated to the hotfix in hand. Its **DAG syntax check is deliberately not
-bypassable**: it is the only automated place DAG code meets the 3.8 production interpreter,
+bypassable**: it is the only automated place DAG code meets the production interpreter,
 and its one external dependency (pulling the base image) is shared with `docker build`, so
 skipping it could never unblock a hotfix that would otherwise succeed.
 
@@ -170,6 +236,9 @@ takes seconds, and the hook cannot tell a hotfix from a forgotten step.
 
 4. **Transition the ticket to In Review** (`getTransitionsForJiraIssue` → the `In Review` id; it was `41`
    on 2026-09-17). Leave a ticket that is already Done as Done.
+   Leave a ticket in **Waiting for Customer** (status On Hold, transition `71`) there when its deploy
+   still waits on a blocker, and comment the squash SHA. Status-to-column map:
+   `/code/vault/context/jira-ticket-conventions.md` "Statuses, board columns and transition ids".
 5. **Comment** the PR id and squash SHA in one line (`addCommentToJiraIssue`, markdown).
 6. Moving to **Done** is not part of merge flow; it happens when the change is verified in production
    (the step 7.5 first-exercise check, or a later measurement).
@@ -178,143 +247,136 @@ takes seconds, and the hook cannot tell a hotfix from a forgotten step.
 The hook checks only that a key is cited; it cannot read Jira status. Steps 4–5 are the part it can't see,
 so don't skip them.
 
-## Step 5.5: Gotcha Checker — Run Between PR Creation and Code Review
+## Step 5.5: Gotcha Checker — RETIRED 2026-10-19
 
-After the PR is created (step 5) and **before** invoking `/code-review:code-review` (step 6), run the gotcha checker against the PR's diff. Findings are surfaced to the user AND injected into the step-6 reviewer prompt under a `## Pre-merge gotcha findings` section. The checker never blocks the merge — its purpose is to feed signal into the review, which has its own gating logic.
+Retired by Akpanoluo at the first 40-row review assessment. In 43 counted merge flows
+(2026-10-06 → 10-19) it fired 27 times and every fire was a false positive; it caught nothing
+either review missed. Three real findings in gotcha-library classes were caught by the reviews
+while the checker stayed silent. Assessment: `## Assessments` in
+`/Users/akpanoluo/code/vault/context/review-comparison-ledger.md`. The runner and checks stay in
+`gotcha-checks/` for reference and the gotcha library stays a reading document; nothing runs them.
+Its ideas for pattern checks go to Jose Cabal-Ugaz as proposed `.review/checks/` (the ledger's
+`## Preflight candidates`).
 
-### Procedure
+## Step 6: The Two Reviews — Run Both In Full, At The Same Time, Before Squash-Merge
 
-1. **Run the runner** from the worktree root. Do not re-implement the matching by hand:
-   ```bash
-   cd <worktree-path>
-   git fetch origin main --quiet
-   git diff origin/main..HEAD | python3 /Users/akpanoluo/.claude/skills/mf/gotcha-checks/run_triggers.py
-   ```
-   It reads every `gotcha-trigger:` block in `/Users/akpanoluo/code/vault/context/airflow-dag-gotchas.md`
-   (`id`, `diff_pattern`, `check`; gotchas without a block are reference-only), tests each `diff_pattern`
-   against the diff with `grep -E`, runs the matching `check` with the diff on stdin, and prints each finding
-   followed by `Gotcha checker: K of N rules triggered`.
+Changed 2026-10-20 (Akpanoluo): both reviews run **in full**, and their comparison is
+**study 2** (`/Users/akpanoluo/code/vault/context/review-comparison-study-2.md`). Study 1
+(`review-comparison-ledger.md`) is closed at row 48; it compared the `/code-review:code-review`
+plugin against a local `/preflight --full`, which starts only **one** hunt. Jose Cabal-Ugaz's
+point is that the bot's full review runs **three**. Study 2 tests both sides at full strength.
 
-   **Why a script (2026-09-17):** re-implementing this by hand got it wrong twice in one run. The fields are
-   YAML `|` block scalars with a trailing newline, and a raw pattern passed to `grep -E` splits on that newline;
-   the empty second half matches every line, so all 17 rules fired on every diff. Matching with Python `re`
-   instead misreads the POSIX classes (`[[:space:]]`). The runner strips both fields, matches only with
-   `grep -E`, and reports any pattern that matches an empty line as `CHECKER PROBLEM: … BROKEN` instead of
-   firing it.
+**A — Claude `/code-review`, full.** From the worktree, run the built-in skill as shipped:
 
-2. **Sanity-check the count before using it.** `N of N` triggered on an ordinary diff means the runner or a
-   pattern is broken, not that the diff is dangerous. Stop and fix it. Exit 2 with `no diff on stdin` means
-   nothing was checked (wrong directory, or the branch has no commits past `origin/main`) — never report
-   that as a clean pass. Tests:
-   `bash /Users/akpanoluo/.claude/skills/mf/gotcha-checks/test_run_triggers.sh`.
+```
+/code-review high --max-findings all <branch>
+```
 
-3. **Surface the output** to the terminal as printed, including any `CHECKER PROBLEM:` lines, and keep
-   the fired rule ids: step 6.5's `## Review comparison` table has a `Gotcha checker` column, and the
-   ledger row records which rules fired and whether each was real.
+- Pass the **branch name** as the target. `origin/main...HEAD` is resolved in the session's
+  checkout, which can be the main tree: there the diff is empty and the review finds nothing
+  (2026-10-20, PR 4899).
 
-4. **Inject into step 6.** When invoking the code-review reviewer agents, prepend the findings to their prompt under a section header `## Pre-merge gotcha findings (from merge-flow step 5.5)`. The reviewers treat findings as concerns to evaluate during review.
+- Run it through the Skill tool (or a sub-agent whose only job is to invoke it). The skill runs
+  its own reviewers. **Never shortcut it**: a session that "reviews the diff itself" because the
+  diff is small is not this arm, and the row is void (2026-10-20, PR 4901: the sub-agent skipped
+  the reviewers on a one-line diff).
+- It posts nothing (no `--comment`, no `--fix`). Its findings come back in the session; copy them
+  into the worklog table.
+- `high` + uncapped is the arm Jose's bench scored best for `/code-review` (`code-review-all`).
 
-### Failure handling
+**B — the bot's full review, 3 hunts.** First read the repo's entry in `repos.json` ("Which form
+B takes" below). **abuilder is `mode: all` (seen 2026-12-22): the bot posts its own review on
+Akpanoluo's PRs a few minutes after step 5, and that posted review is B.** Wait for it and read it
+(`aws codecommit get-comments-for-pull-request --profile dev --pull-request-id <PR>`). Run the dry
+run below only where the bot does not cover the PR, or on a commit pushed after the one it read:
 
-- **Malformed gotcha-trigger block, or a pattern `grep -E` rejects or that matches an empty line:** the runner prints `CHECKER PROBLEM:`, skips that gotcha and continues. Don't block the merge for a documentation bug; fix the block in the library.
-- **Check script exits non-zero:** treat as a finding; surface its stderr in the output. Don't block.
-- **No triggers match:** print the "0 of N rules triggered" line and proceed.
-- **User wants to skip the checker:** if the user explicitly says to skip step 5.5, do so and proceed to step 6. No flag needed.
+```
+/review-pr <PR id> --dry-run --profile dev
+```
 
-### Reference
-
-- Spec and design: `/Users/akpanoluo/code/vault/work-logs/2026/04-april/2026-04-28-merge-flow-gotcha-checker/overview.md`
-- Runner and its tests: `/Users/akpanoluo/.claude/skills/mf/gotcha-checks/run_triggers.py`, `test_run_triggers.sh`
-- Check scripts: `/Users/akpanoluo/.claude/skills/mf/gotcha-checks/`
-- Gotcha library: `/Users/akpanoluo/code/vault/context/airflow-dag-gotchas.md`
-
-## Code Review — Run Before Merge (CodeCommit-Adapted)
-
-After the PR is created and **before** squash-merge, invoke `/code-review:code-review` against the PR. The shipped skill is GitHub-only (`gh` CLI + github.com permalink format). For abuilder (CodeCommit) it works with these adaptations baked in — apply them automatically without asking:
-
-**Skip these steps from the shipped skill:**
-- Step 1 (eligibility check via `gh pr view`) — you just opened the PR; it's open, not draft, no prior review
-- Step 3 (Haiku PR-summary agent) — you authored the PR and have the diff in context
-
-**Adapt these steps:**
-- Step 4 reviewers: feed them `cd <worktree> && git diff <merge-base-sha>..<head-sha>` instead of `gh pr diff`. Reviewers are then host-agnostic.
-- Step 8 (post comment): use `awscc post-comment-for-pull-request --pull-request-id <PR_ID> --repository-name abuilder --before-commit-id <full-base-sha> --after-commit-id <full-head-sha> --content "..."` instead of `gh pr comment`. CodeCommit requires explicit before/after commit IDs.
-- Code citations: github.com permalink format (`https://github.com/.../blob/<sha>/file#L4-L7`) does not render in CodeCommit. If issues are found, cite as `path/to/file.py:42-45` plain text — accept the loss of clickable links.
-
-**For non-abuilder repos on GitHub:** run the shipped skill as-is, no adaptations.
-
-### Handling Findings
-
-- **No high-confidence issues (score ≥ 80)** → proceed straight to squash-merge. Do not pause.
-- **Issues found, minor (style, nit, small bug, missing edge case)** → fix in the worktree, commit + push (PR auto-updates), then proceed to squash-merge. Do **not** re-run the review (avoids infinite loops). Do **not** alert the user.
-- **Issues found, significant** → STOP. Surface to user before any further action. "Significant" means: invalidates the PR's purpose (the change doesn't actually do what the PR claims), introduces a new bug worse than the one being fixed, or breaks a contract (API, data shape, downstream consumer). Use judgment — when in doubt, alert.
-
-## Step 6.5: Preflight `--full` And The Review Comparison — Run With The Code Review, Before Squash-Merge
-
-Two independent reviews run on every PR, started together, and the worklog records what each
-found, alongside what the step 5.5 gotcha checker fired on the same diff. Standing since
-2026-10-06, Akpanoluo's decision, with an assessment due after 40 merge flows. The comparison
-answers two questions: keep both reviews or drop one, and which patterns (gotcha-checker rules,
-or anything else pattern-shaped that caught something real) belong in `/preflight`'s
-`.review/checks/` so every author gets them, not just this seat (added 2026-10-07).
-
-**Why both:** on the two PRs of 2026-10-06 they found different classes of thing. The code review
-(step 6) found the only defect in the diff; `/preflight --full` found the things around the diff
-(a wrong cost claim in the description, a precedent that had not run a night, a pre-existing table
-worth checking) and the repo's own `.review/run_checks.sh` rules, which Akpanoluo's PRs otherwise
-never meet because he is not on the bot's author list for abuilder. Dropping either loses a class
-of finding, not a fraction.
+- This is exactly the bot's review on a covered author's PR: checks, playbook pass, **three**
+  hunts, grouping and cut. It posts nothing. Record the hunt count the run reports.
+  (Until 2026-12-22 this section said that abuilder's bot does not review Akpanoluo's PRs. That
+  was stale: PR 6107 merged on A and a dry run while the posted review, 3 ⚠, sat unread.)
+- `git-remote-codecommit` may be missing from PATH: prepend `~/Library/Python/3.9/bin` for the
+  command. The `claude-bot` profile does not exist on the laptop; `--profile dev` only reads.
+- `/preflight --full` is no longer a merge-flow step: locally it runs one hunt, so it is the weak
+  form of B. Use `/preflight` (checks only) before step 5 when you want a fast description and
+  checks pass; it does not count as arm B.
 
 ### Procedure
 
-1. **Start both as soon as step 5.5 is done, in the same turn.** Launch the step 6 code review
-   agents, and in parallel run Jose Cabal-Ugaz's preflight skill in full mode from the worktree
-   root, with the PR title and the description file (as posted in step 5, `.review/PR_TEMPLATE.md`
-   headers kept) passed, or the description checks are skipped silently:
-   ```bash
-   /preflight --full --base origin/main --title "<PR title>" --description-file <description file>
-   ```
-   `--full` is the checks, the playbook pass and the bug hunt (5 to 12 minutes, one headless Opus
-   session on the seat); follow the preflight skill's **Full review** section, including the
-   `hunt.py wait` step. The code review takes about 3 minutes.
-2. **Fix nothing until both have returned.** Each must see the same commit. On 2026-10-06 the
-   step-6 fix landed while the hunt was still reading the worktree, and the comparison for that
-   finding was lost.
-3. **Merge the findings and apply the step 6 findings policy to the union.** `BLOCK` and real
-   `WARN` lines from the checks, and real playbook or hunt findings, are fixed like a step 6 minor
-   (worktree commit + push, or `awscc update-pull-request-description` for description-only ones),
-   then the checks re-run once. A false positive from the checks is noted with its reason; the fix
-   for it is a PR to `.review/checks/`, never a silent skip.
-4. **Write the `## Review comparison` table into the worklog** (step 9 fills the rest):
+1. **Start A and B in the same turn**, on the same commit, as soon as step 5 is done.
+   **Run A in the main session, never in a fork or a sub-agent** (2026-12-22). In a fork the
+   skill runs as one session without its reviewer sub-agents: on the 18 forked rows of study 2
+   (from 12-10), A fell from 6.2 to 2.0 real findings per round and returned zero findings four
+   times, while B did not change. Confirm that A's reviewers ran and write "A reviewers
+   confirmed" in the study row; a row without it does not count.
+2. **Fix nothing until both have returned.** Each must see the same commit (2026-10-06: a fix
+   landed while the hunt was reading the worktree, and that comparison was lost).
+3. **Apply the findings policy to the union of A and B:**
+   - No real issue → squash-merge. Do not pause.
+   - Minor (style, nit, small bug, missing edge case, description claim) → fix in the worktree,
+     commit + push (or `awscc update-pull-request-description` for description-only), then merge.
+     Do **not** re-run the reviews. Do **not** alert the user.
+   - A finding that predicts a change in row count, data volume or cost is not minor until it
+     is measured. Run the query first, then rate it (PR 5401, 2026-11-17: rated minor without
+     a measurement, merged, reverted the same day).
+   - **Significant** (the PR does not do what it claims, a new bug worse than the old, a broken
+     contract: API, data schema, downstream consumer) → STOP and surface to the user.
+   - A `BLOCK` from B's checks that is a false positive is noted with its reason; its fix is a PR
+     to `.review/checks/`, never a silent skip.
+   - **Exception: the merge needs someone else's approval** (today only arctag, to Balaji;
+     abuilder and lal-pipeline merge through this flow with no outside approval). Then the "no re-run" rule above does not apply: fix,
+     push, and run A and B again on the new commit, round after round, until a round returns
+     **0 issues**. Only then ask for the approval. A reviewer's time costs more than a
+     review round (rule set 2026-11-05, PR 5151). Record each round's counts in the worklog.
+     - **0 issues** = B has 0 ⚠ and 0 ▫, and A has no correctness bug in code the change
+       actually runs (the configs and paths the rollout uses). Repeats of a point already
+       dismissed with a reason, style, naming, comment layout and design ("altitude") opinions
+       do not count. `--max-findings all` never returns an empty list, so "0 findings" is not
+       the bar.
+     - **Limit: 3 rounds** (was 4 until 2026-12-22). If round 3 still has an issue, stop and
+       bring it to Akpanoluo with the round table; do not start round 4. Stop sooner when every
+       new finding of a round is in code that an earlier round added: more rounds then review
+       the loop, not the change.
+     - **Keep the scope.** A fix answers its own finding. Do not harden paths no config uses:
+       on PR 5151 about half the findings in rounds 7–12 were in code earlier rounds added.
+4. **Write the `## Review comparison` table into the worklog**:
 
-   | Finding | Gotcha checker | Code review | Preflight checks | `--full` playbook | `--full` hunt | Real? |
-   |---|---|---|---|---|---|---|
+   | Finding | A: `/code-review` | B: checks | B: playbook | B: hunts | Real? |
+   |---|---|---|---|---|---|
 
-   One row per distinct finding from any of the three sources, `raised (<score>)` / `raised` / `no`
-   per column, and in `Real?` the verdict with the fix or the reason it was a false positive. The
-   `Gotcha checker` column carries the rule id from step 5.5 (`raised [inc-flag-two-domain-filter-branches]`);
-   a rule that fired and was read as fine is a false positive here, like any other cleared note.
-   Add a line under the table for anything none of them could see (live-system facts found in
-   pre-flight).
-5. **Append one row to the ledger** `/Users/akpanoluo/code/vault/context/review-comparison-ledger.md`
-   (columns are in the file, including the gotcha-checker rule ids that fired and how many were
-   real). If any rule, or any real code-review finding, caught something the preflight checks did
-   not and the finding is pattern-shaped (a diff grep plus a check, the shape `.review/checks/`
-   takes), add it to the ledger's `## Preflight candidates` list with the row number, or increment
-   its count if it is already there. Then count the rows.
-6. **Assessment at 40.** When the row just appended is number 40 (or any later multiple of 40
-   with no assessment since), run the assessment in that same merge flow and report it to
-   Akpanoluo before squash-merge: by diff kind, what each source found that the others missed,
-   false positive rates per source and per gotcha rule, time and seat cost, a recommendation to
-   keep both reviews or drop one, and the `## Preflight candidates` list ranked by real catches,
-   as the proposed set of checks to offer Jose Cabal-Ugaz for `pr-review-bot`. Record it under
-   `## Assessments` in the ledger. Until then, no commentary on the comparison in chat.
+   One row per distinct finding, `raised` / `no` per column, and in `Real?` the verdict with the
+   fix or the reason it was a false positive. Judge against the code and the live system, not by
+   which arm raised it. Add a line for anything neither arm could see.
+5. **Append one row to study 2** (columns are in the file) and count the rows. At counted row 40,
+   run the assessment that the file's `## Questions` section defines, in that same merge flow,
+   and report it before squash-merge. Until then, no commentary on the comparison in chat.
 
-Repo has no `.review/` folder → `--full` does not apply; run the code review alone, say so, and
-record the ledger row with the preflight columns as `n/a`.
+**Which form B takes — read the repo's entry in `~/Repositories/pr-review-bot/repos.json`
+before step 6** (`git -C ~/Repositories/pr-review-bot pull` first; coverage grows, e.g.
+quicksight joined 2026-11-02 in `mode: all`):
 
-Installed from `~/Repositories/pr-review-bot` (`~/.claude/skills/preflight` is a symlink into the
-clone's `skill/` folder); `git -C ~/Repositories/pr-review-bot pull` picks up Jose's updates.
+- **Bot covers the author** (`mode: all`, or the author is in `authors`): the bot posts its own
+  review on the PR, and that posted review is B. Read it
+  (`aws codecommit get-comments-for-pull-request`, the repo's account profile). If a commit
+  changed the code after the commit the bot read (`afterCommitId`), also run
+  `/review-pr <repo>#<PR> --dry-run` on the final commit; the profile comes from `repos.json`.
+  Never merge without reading the posted review (2026-11-03: quicksight PR 157 merged on A
+  alone while the bot's ✋/⚠ sat unread).
+- **Repo covered, author not** (a repo in `mode: authors` that does not list him; none on
+  2026-12-22, every repo is `mode: all`): the dry run above is B.
+- **Repo not in `repos.json`, or no `.review/` folder**: B does not apply; run A alone, say so,
+  and do not write a study-2 row.
+
+For non-abuilder repos on GitHub, A is the same command; B applies only if the bot covers the repo.
+
+Citations: CodeCommit does not render github.com permalinks, so cite `path/to/file.py:42-45`.
+
+Installed from `~/Repositories/pr-review-bot` (`~/.claude/skills/review-pr` and
+`~/.claude/skills/preflight` are symlinks into the clone's `skill/` folder);
+`git -C ~/Repositories/pr-review-bot pull` picks up Jose's updates.
 
 ## Cleanup — Run Every Step From The Main Repo
 
@@ -327,11 +389,30 @@ cd /Users/akpanoluo/code/abuilder
 git push origin --delete <branch>
 git worktree remove ../abuilder-<branch>
 git branch -D <branch>
-git checkout -- .          # discard local edits that were committed via the worktree
-git pull
+git fetch origin main
+git diff --name-only HEAD   # list main-tree edits; empty → skip to git pull
 ```
 
-The `git checkout -- .` is necessary because files edited interactively in the main tree before the worktree was created will block `git pull` with "local changes would be overwritten". Discarding them is safe — the squash merge already contains those changes.
+For each file the last command lists, discard it **only if** its working copy already equals the merged version:
+
+```bash
+git diff --quiet origin/main -- <file> && git show HEAD:<file> > <file>   # not `git checkout --`: a deny rule blocks it (2026-12-22)
+```
+
+Then do the same for untracked files that the merge adds (a new file made in the main tree and copied to the worktree in step 3 stays untracked here, and blocks `git pull` with "untracked working tree files would be overwritten"):
+
+```bash
+git ls-files --others --exclude-standard   # list untracked files
+# for each listed file:
+git cat-file -e origin/main:<file> 2>/dev/null && \
+  [ "$(git hash-object <file>)" = "$(git rev-parse origin/main:<file>)" ] && rm <file>
+```
+
+An untracked file that `origin/main` does not have cannot block the pull — leave it alone. One that `origin/main` has with different content — keep it, list it for the user, and stop before the pull.
+
+Then `git pull`.
+
+Files edited in the main tree before the worktree existed block `git pull` with "local changes would be overwritten". A file whose working copy matches `origin/main` is safe to discard: the squash merge already contains it. A file that still differs belongs to someone else — another window, or an edit this merge did not carry. **Never discard it, and never run `git checkout -- .`** (it reverts every uncommitted file in the main tree, including other windows' live work). Leave it in place, list it for the user, and let `git pull` succeed or fail on its own. If the pull fails, surface the conflicting files and stop.
 
 ## Step 7.5: First-Exercise Check — Run After Squash-Merge, Before Cleanup
 

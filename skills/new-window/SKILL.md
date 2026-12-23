@@ -16,6 +16,8 @@ If the user passed slugs as arguments, use them. Otherwise:
 1. Pick 1+ kebab-case slugs based on session context, one per concern that should become its own fresh-session worklog.
 2. **Do not wait for confirmation of the names** — write the worklogs and state the chosen slugs in the report (Akpanoluo, 2026-09-13: "I'm not precious about the names! let's not do that again"). The only thing worth a pause is the *count* of windows when one-vs-many is genuinely unclear, or an ambiguous parent worklog (Step 2).
 
+3. **Check for overlap before you write a worklog** (added 2026-12-22; on 2026-10-20 three windows reviewed one topic on the same day). For each slug, run `git -C /Users/akpanoluo/code/abuilder worktree list` and list today's and yesterday's worklog folders. If an open worktree or a recent worklog covers the same topic, do not spawn that child: name the existing one in the report and send the new context to it.
+
 Single-handoff case (N=1) is normal. If the user just wants a context reset on the same work, propose one slug like `<original-topic>-continuation`.
 
 ## Step 2 — Identify or create the originating worklog
