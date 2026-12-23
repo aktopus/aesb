@@ -28,7 +28,6 @@ When invoked, execute ALL steps of the Merge Flow from CLAUDE.md in sequence **w
      --description "## Summary\n<description>\n\n## Work Log\n/code/vault/work-logs/..." \
      --targets repositoryName=abuilder,sourceReference=<branch>,destinationReference=main
    ```
-5.5. ~~Gotcha checker~~ — **retired 2026-10-19** (see Step 5.5 below); go straight from step 5 to step 6
 6. **Run both reviews in full, at the same time**: A = `/code-review high --max-findings all <branch>`, B = the bot's 3-hunt review: its posted review where the bot covers the PR (abuilder, since `mode: all`), else `/review-pr <PR> --dry-run`. Fix nothing until both return — see Step 6 below
 6.5. **Review comparison** — table in the worklog, one row in study 2 (`review-comparison-study-2.md`); assessment at 40 rows — see Step 6 below
 7. Squash-merge with a meaningful commit message (auto-generate, do NOT ask to confirm):
@@ -75,7 +74,7 @@ Fires when the diff touches any silo-keyed routing config in `airflow-dags/daily
 - Commit message body: 1-3 sentences explaining why and what it affects
 - Do not pause between steps to ask for confirmation
 - If there's an existing worktree with uncommitted changes, use it rather than creating a new one
-- Ask if the user wants a paired work-log only if one doesn't already exist for this work
+- Create the paired work-log when one doesn't already exist for this work; do not ask
 
 ## Step 4.65: SQL EXPLAIN Gate — Run Before PR Creation (ASB-4763)
 
@@ -102,7 +101,7 @@ Code review only sees the diff, and the diff only sees version control. When a c
 
 The branch diff does any of:
 - Suspends, drops, or stops scheduling a **Snowflake Task** (or adds Airflow code that "replaces" one)
-- Replaces/renames an **SP, table, or view** that Snowflake Tasks, Balaji's crons (his Mac / aspantemp2), or Artemio's QuickSight SQL might call
+- Replaces/renames an **SP, table, or view** that Snowflake Tasks, Balaji's crons (EC2 boxes / aspantemp2), or Artemio's QuickSight SQL might call
 - Renames/removes **secrets, IAM-referenced resources, S3 paths** consumed by name outside the repo
 
 ### Procedure
@@ -165,17 +164,19 @@ suite and not a pass; `/usr/bin/python3` (3.9.6) is the one with the dev deps.
 
 ### What this step does NOT cover
 
-Three interpreters are in play and **none of the test runs use production's**:
+The laptop venv above uses production's interpreter pair. The other runs do not:
 
 | Interpreter | Where | Runs |
 |-------------|-------|------|
-| ~3.9 (laptop) | this step | pytest |
+| **3.12 + Airflow 2.11.2** (laptop venv) | this step | pytest, on the pair production runs |
+| ~3.9 (laptop fallback) | this step, only when the venv is missing | pytest |
 | 3.11 | CodeBuild `standard:7.0` | pytest |
-| **3.12** | `apache/airflow:2.11.2` | **what production actually executes** (3.8.19 / 2.8.4 until ASB-3486, 2026-10-13) |
+| **3.12** | `apache/airflow:2.11.2` | **what production executes** |
 
-So code that passes on 3.9 and 3.11 can still break on 3.12 (modules removed in 3.12, such as
-`distutils` and `imp`), passing this gate and CodeBuild, then failing at DagBag import in prod — where the DAG **silently disappears from
-the scheduler** rather than erroring loudly. `airflow/buildspec.yml` covers this with a
+So code that passes on 3.9 or 3.11 can still break on 3.12 (modules removed in 3.12, such as
+`distutils` and `imp`). A run on the fallback interpreter passes this gate and CodeBuild, then fails
+at DagBag import in prod, where the DAG **silently disappears from the scheduler** rather than
+erroring loudly. `airflow/buildspec.yml` covers this with a
 `compileall` step against the real base image, but that only runs on a manual AirflowDeploy.
 
 If a diff adds syntax you're unsure about, check it directly:
@@ -246,17 +247,6 @@ takes seconds, and the hook cannot tell a hotfix from a forgotten step.
 
 The hook checks only that a key is cited; it cannot read Jira status. Steps 4–5 are the part it can't see,
 so don't skip them.
-
-## Step 5.5: Gotcha Checker — RETIRED 2026-10-19
-
-Retired by Akpanoluo at the first 40-row review assessment. In 43 counted merge flows
-(2026-10-06 → 10-19) it fired 27 times and every fire was a false positive; it caught nothing
-either review missed. Three real findings in gotcha-library classes were caught by the reviews
-while the checker stayed silent. Assessment: `## Assessments` in
-`/Users/akpanoluo/code/vault/context/review-comparison-ledger.md`. The runner and checks stay in
-`gotcha-checks/` for reference and the gotcha library stays a reading document; nothing runs them.
-Its ideas for pattern checks go to Jose Cabal-Ugaz as proposed `.review/checks/` (the ledger's
-`## Preflight candidates`).
 
 ## Step 6: The Two Reviews — Run Both In Full, At The Same Time, Before Squash-Merge
 
